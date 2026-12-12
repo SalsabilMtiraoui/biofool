@@ -3,6 +3,7 @@ import torch
 from torchmetrics.image import StructuralSimilarityIndexMeasure
 
 def run_taxonomy_attack(all_x, all_y, rank_ids, rank_name, classifier, encoder, device, batch_size=32, steps=100, c=1.0):
+    """Rank-level CW. """
     chunks = []
 
     for start in range(0, len(all_x), batch_size):
@@ -78,8 +79,30 @@ def calculate_ssim(final, original, device, fooled, batch_size=64):
 
     return values[fooled].median().item() if fooled.any() else float("nan")
 
-# PGD: how often does the attack succeed if no pixel may change by more than eps/255?
+def run_taxonomic_pgd(x, y, rank_ids, eps_255, classifier, encoder, steps=20):
+    """Rank-level PGD under an L-inf budget of eps_255/255."""
+    eps = eps_255 / 255
+    alpha = eps / 4
+    allowed = rank_ids[None, :] != rank_ids[y][:, None]   # True = different rank from true
+    delta = torch.zeros_like(x, requires_grad=True)
+
+    for _ in range(steps):
+        attacked = (x + delta).clamp(0, 1)
+        scores = classifier(encoder(attacked))
+        best_same = scores.masked_fill(allowed, -1e9).max(dim=1).values
+        best_other = scores.masked_fill(~allowed, -1e9).max(dim=1).values
+        loss = (best_other - best_same).sum()
+
+        grad, = torch.autograd.grad(loss, delta)
+        with torch.no_grad():
+            delta += alpha * grad.sign()
+            delta.clamp_(-eps, eps)
+            delta.copy_((x + delta).clamp(0, 1) - x)
+
+    return (((x + delta).detach().clamp(0, 1)) * 255).round() / 255
+    
 def pgd_attack(x, y, classifier, encoder, eps, steps=50, rel_step=0.25):
+    """ PGD: how often does the attack succeed if no pixel may change by more than eps/255?"""
     # Set a perturbation budget
     alpha = rel_step * eps
     delta = ((x + (torch.rand_like(x) * 2 - 1) * eps).clamp(0, 1) - x).requires_grad_(True)
@@ -138,7 +161,7 @@ def evaluate_pgd(all_x, all_y, pgd_imgs, classifier, encoder):
         print(rows[-1])
     return rows
 
-# For black-box transfer
+# Black-box transfer
 def evaluate_transfer(imgs, clean_imgs, labels, classifier, encoder, device, rank_ids=None, batch_size=64):
     predictions = []
     with torch.no_grad():
